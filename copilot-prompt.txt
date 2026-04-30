@@ -1,0 +1,23 @@
+You are fixing SonarCloud issues in a pull request.
+Repository: ArneMuijshondt/Testrepo
+Pull request: #90
+Branch: E2
+
+Fix the reported issues with minimal changes.
+Do not modify unrelated code.
+Do not run any shell commands, tests, or builds. Only read and edit files.
+Preserve existing behavior unless a security fix requires a safe change.
+
+Issues:
+- file: src/main/java/com/hessers/testrepo/controller/CustomerRestController.java | line: 7 | severity: low | type: CODE_SMELL | message: Remove this unused import 'org.springframework.stereotype.Service'.
+
+After applying all fixes, output a summary in the following exact format:
+FIX_SUMMARY_START
+Use a markdown bullet list. For each fix you made, add a top-level bullet describing what you changed, followed by the filename and line number separated by a pipe. Under that bullet, add sub-bullets for each SonarCloud issue that fix resolves, in the format: Severity Type | Issue message.
+Example:
+* Removed unused variable 'password' | ShipmentService.java line 25
+  * Medium Vulnerability | 'password' detected in this expression, review this potentially hard-coded password.
+  * Low Code Smell | Remove this unused 'password' local variable.
+FIX_SUMMARY_END
+
+Only include the bullet list between FIX_SUMMARY_START and FIX_SUMMARY_END, nothing else between those markers.

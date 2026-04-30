@@ -1,0 +1,15 @@
+spring:
+  application:
+    name: Testrepo
+  datasource:
+    url: jdbc:mysql://localhost:3306/testrepo?serverTimezone=Europe/Brussels
+    username: HESSERS
+    password: sql
+    driver-class-name: com.mysql.cj.jdbc.Driver
+  jpa:
+    hibernate:
+      ddl-auto: update
+    show-sql: true
+
+server:
+  port: 8081

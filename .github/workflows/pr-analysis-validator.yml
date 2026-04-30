@@ -1,0 +1,232 @@
+name: PR Validation against TA
+
+run-name: "PR Validator - PR #${{ github.event.issue.number }}"
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  validate-pr:
+    runs-on: ubuntu-latest
+    if: |
+      startsWith(github.event.comment.body, '/validate-pr') &&
+      github.event.issue.pull_request != null &&
+      github.event.comment.user.type != 'Bot' &&
+      (
+        github.event.comment.author_association == 'OWNER' ||
+        github.event.comment.author_association == 'MEMBER' ||
+        github.event.comment.author_association == 'COLLABORATOR'
+      )
+
+    steps:
+      - name: Resolve PR number
+        id: resolve
+        run: |
+          echo "pr_number=${{ github.event.issue.number }}" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch PR branch
+        id: fetch-pr
+        run: |
+          PR_DATA=$(curl -s \
+            -H "Authorization: token ${{ github.token }}" \
+            "https://api.github.com/repos/${{ github.repository }}/pulls/${{ steps.resolve.outputs.pr_number }}")
+          HEAD_REF=$(echo "$PR_DATA" | jq -r '.head.ref')
+          echo "head_ref=${HEAD_REF}" >> "$GITHUB_OUTPUT"
+
+      - name: Parse attachment URL from comment
+        id: attachments
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+        run: |
+          URLS=$(echo "$COMMENT_BODY" | grep -oP 'https://github\.com/user-attachments/files/[0-9]+/[^\s)]+' || true)
+          COUNT=$(echo "$URLS" | grep -c 'https://' || true)
+
+          echo "Found ${COUNT} attachment(s)"
+
+          if [ "$COUNT" -lt 1 ]; then
+            gh pr comment "${{ steps.resolve.outputs.pr_number }}" \
+              --repo "${{ github.repository }}" \
+              --body "❌ **Usage:** \`/validate-pr\` requires a Technical Analysis document (PDF) attached to this comment.
+
+          **How to use:**
+          1. Type \`/validate-pr\` in a new comment
+          2. Attach the TA document as a PDF (drag and drop or paste)
+          3. Submit the comment"
+            exit 0
+          fi
+
+          TA_URL=$(echo "$URLS" | sed -n '1p')
+          echo "Detected TA URL: ${TA_URL}"
+          echo "ta_url=${TA_URL}" >> "$GITHUB_OUTPUT"
+          echo "has_attachments=true" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout PR branch
+        if: steps.attachments.outputs.has_attachments == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.fetch-pr.outputs.head_ref }}
+          fetch-depth: 0
+
+      - name: Install PDF tools
+        if: steps.attachments.outputs.has_attachments == 'true'
+        run: sudo apt-get install -y poppler-utils
+
+      - name: Download and extract TA document
+        if: steps.attachments.outputs.has_attachments == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TA_URL: ${{ steps.attachments.outputs.ta_url }}
+        run: |
+          echo "Downloading TA from: $TA_URL"
+          if ! curl -fsSL -L \
+            -H "Authorization: token ${{ secrets.DOWNLOAD_PAT }}" \
+            "$TA_URL" -o ta-document.pdf; then
+            gh pr comment "${{ steps.resolve.outputs.pr_number }}" \
+              --repo "${{ github.repository }}" \
+              --body "❌ Failed to download the TA document. Please re-attach it and try again."
+            exit 1
+          fi
+
+          echo "Downloaded PDF: $(du -h ta-document.pdf | cut -f1)"
+
+          # Extract full text from PDF (images are ignored automatically)
+          pdftotext -layout ta-document.pdf ta-document-full.txt
+          echo "Full text extracted: $(wc -l < ta-document-full.txt) lines"
+
+          # Extract only the Acceptance Criteria section
+          # AC is always the last section in the TA, so we grab everything from that header onward
+          awk '/^Acceptance Criteria/,0' ta-document-full.txt | tail -n +2 | sed '/^[[:space:]]*$/d' > ac-section.txt
+
+          AC_LINES=$(wc -l < ac-section.txt)
+          echo "Acceptance Criteria extracted: ${AC_LINES} lines"
+
+          if [ "$AC_LINES" -lt 1 ]; then
+            gh pr comment "${{ steps.resolve.outputs.pr_number }}" \
+              --repo "${{ github.repository }}" \
+              --body "❌ Could not find an **Acceptance Criteria** section in the TA document. Make sure the PDF contains a section titled exactly \`Acceptance Criteria\`."
+            exit 1
+          fi
+
+          echo "--- Acceptance Criteria preview ---"
+          cat ac-section.txt
+
+      - name: Fetch changed files from PR
+        if: steps.attachments.outputs.has_attachments == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api repos/${{ github.repository }}/pulls/${{ steps.resolve.outputs.pr_number }}/files \
+            --jq '.[].filename' | grep -E '\.(java|ts|js|py)$' > changed-files-list.txt || true
+          echo "Changed files:"
+          cat changed-files-list.txt
+
+      - name: Build Copilot prompt
+        if: steps.attachments.outputs.has_attachments == 'true'
+        run: |
+          {
+            echo "You are validating whether the code changes in a pull request correctly implement the Acceptance Criteria from a Technical Analysis (TA) document."
+            echo "Repository: ${{ github.repository }}"
+            echo "Pull request: #${{ steps.resolve.outputs.pr_number }}"
+            echo "Branch: ${{ steps.fetch-pr.outputs.head_ref }}"
+            echo ""
+            echo "== ACCEPTANCE CRITERIA (extracted from TA) =="
+            cat ac-section.txt
+            echo ""
+            echo "== CHANGED FILES IN THIS PR =="
+            cat changed-files-list.txt
+            echo ""
+            echo "The repository is checked out at the PR branch."
+            echo "You MUST open and read every file listed above before drawing any conclusions."
+            echo "Do not assume a file is missing, empty, or unimplemented without reading it first."
+            echo "Only mark an AC as missing or not implemented if you have read the relevant files and confirmed the implementation is absent."
+            echo ""
+            echo "Validate each Acceptance Criterion against the changed files and produce a structured report in this EXACT format:"
+            echo ""
+            echo "VALIDATION_REPORT_START"
+            echo "### ✅ Implemented correctly"
+            echo "* (AC items fully and correctly implemented — reference file, class, method and line number)"
+            echo ""
+            echo "### ⚠️ Partially implemented or deviations found"
+            echo "* (AC items partially met or implemented differently than specified — include file and line)"
+            echo ""
+            echo "### ❌ Missing or not implemented"
+            echo "* (AC items confirmed absent after reading all changed files)"
+            echo ""
+            echo "### 💡 Suggestions"
+            echo "* (optional: improvements, risks, or observations not directly tied to an AC)"
+            echo "VALIDATION_REPORT_END"
+            echo ""
+            echo "Rules:"
+            echo "- Only include content between VALIDATION_REPORT_START and VALIDATION_REPORT_END markers."
+            echo "- Validate against the Acceptance Criteria only — do not invent requirements."
+            echo "- You MUST read every changed file before reporting. Never report a file as missing without reading it."
+            echo "- Be specific: reference file names, class names, method names, and line numbers where possible."
+            echo "- Do not run shell commands, builds, or tests."
+            echo "- You may read additional source files in the repository for context."
+            echo "- Keep the report concise and developer-friendly."
+          } > copilot-prompt.txt
+
+          echo "--- Copilot prompt preview (first 40 lines) ---"
+          head -40 copilot-prompt.txt
+          echo "--- Full prompt: $(wc -l < copilot-prompt.txt) lines, $(wc -c < copilot-prompt.txt) bytes ---"
+
+      - name: Cache Copilot CLI
+        if: steps.attachments.outputs.has_attachments == 'true'
+        uses: actions/cache@v4
+        id: cache-copilot
+        with:
+          path: ~/.local/bin
+          key: copilot-cli-${{ runner.os }}
+
+      - name: Install Copilot CLI
+        if: steps.attachments.outputs.has_attachments == 'true' && steps.cache-copilot.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL https://gh.io/copilot-install | bash
+
+      - name: Add Copilot CLI to PATH
+        if: steps.attachments.outputs.has_attachments == 'true'
+        run: echo "$HOME/.local/bin" >> $GITHUB_PATH
+
+      - name: Run Copilot validation
+        if: steps.attachments.outputs.has_attachments == 'true'
+        env:
+          COPILOT_GITHUB_TOKEN: ${{ secrets.COPILOT_PAT1 }}
+        run: |
+          copilot -p "$(cat copilot-prompt.txt)" --model ${{ vars.COPILOT_MODEL || 'gpt-4.1' }} --allow-tool=write --no-ask-user 2>&1 | tee copilot-output.log
+
+      - name: Extract validation report
+        if: steps.attachments.outputs.has_attachments == 'true'
+        id: report
+        run: |
+          REPORT=$(awk '/VALIDATION_REPORT_START/{found=1; next} /VALIDATION_REPORT_END/{found=0} found' copilot-output.log)
+
+          if [ -z "$REPORT" ]; then
+            REPORT="Copilot did not produce a structured report. Check the workflow logs."
+          fi
+
+          echo "report<<EOF" >> "$GITHUB_OUTPUT"
+          echo "$REPORT" >> "$GITHUB_OUTPUT"
+          echo "EOF" >> "$GITHUB_OUTPUT"
+
+      - name: Post validation report on PR
+        if: steps.attachments.outputs.has_attachments == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPORT: ${{ steps.report.outputs.report }}
+        run: |
+          gh pr comment "${{ steps.resolve.outputs.pr_number }}" \
+            --repo "${{ github.repository }}" \
+            --body "## 📋 PR Validation Report
+
+          **Branch:** \`${{ steps.fetch-pr.outputs.head_ref }}\` | **Analyzed against:** Acceptance Criteria from TA
+
+          ${REPORT}
+
+          ---
+          *AI analysis by Copilot — final review remains with the developer.*"
